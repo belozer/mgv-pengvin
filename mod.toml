@@ -1,0 +1,5 @@
+id = "mgv_voice"
+name = "MGV Voice Hook"
+version = "0.1.0"
+library = "libmgv_voice.so"
+abi = "1.5"

@@ -1,0 +1,98 @@
+#include "common.h"
+#include "voice_pak.h"
+#include "pengvin_mod.h"
+#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+
+VoiceHookState g_vh;
+static const pengvin_host_api_t *g_host = nullptr;
+static uint64_t g_hook_slot = 0;
+
+uint64_t vh_qpc_us() {
+    struct timespec t{}; clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000ULL + (uint64_t)t.tv_nsec / 1000ULL;
+}
+
+void vh_log(const char *fmt, ...) {
+    if (!g_host || !g_host->log) return;
+    char buf[2048]; va_list ap; va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap); va_end(ap);
+    g_host->log(g_host->ctx, PENGVIN_LOG_INFO, (pengvin_utf8_t){(const uint8_t*)buf, strlen(buf)});
+}
+
+bool vh_is_readable(const void *p, size_t n) {
+    return g_host && g_host->memory.is_readable && p &&
+        g_host->memory.is_readable((uintptr_t)p, n);
+}
+bool vh_is_rw(const void *p, size_t n) { return vh_is_readable(p, n); }
+bool vh_patch_qword(uint64_t *slot, uint64_t value) {
+    if (!g_host || !g_host->memory.write) return false;
+    return g_host->memory.write((uintptr_t)slot, (const uint8_t*)&value, sizeof(value));
+}
+void vh_load_config() {}
+void vh_save_config() {}
+
+static bool read_u64(uintptr_t addr, uint64_t &v) {
+    return g_host->memory.read && g_host->memory.read(addr, (uint8_t*)&v, sizeof(v));
+}
+static bool validate_game(uintptr_t base) {
+    if (!base || g_host->title_image_size != 0x0B06D000u || g_host->title_timestamp != 0x6AF783D4u)
+        return false;
+    uint64_t vt0=0, vt27=0;
+    if (!read_u64(base + rva::WP_VTABLE, vt0) ||
+        !read_u64(base + rva::WP_VTABLE + 27u*8u, vt27)) return false;
+    if (vt0 != base + rva::GENERATE_FRAME || vt27 != base + rva::WP_VT27_FN) return false;
+    static const uint8_t expected[8] = {0x0f,0xb7,0x81,0xaa,0x00,0x00,0x00,0xc3};
+    uint8_t actual[8]{};
+    if (!g_host->memory.read(base + rva::WP_VT27_FN, actual, sizeof(actual))) return false;
+    return memcmp(actual, expected, sizeof(expected)) == 0;
+}
+
+static void native_shutdown(uintptr_t) {
+    vh_log("shutdown requested; mixer worker is process-lifetime in this initial port");
+}
+
+extern "C" __attribute__((visibility("default")))
+bool pengvin_mod_entry(const pengvin_host_api_t *host, pengvin_mod_callbacks_t *callbacks) {
+    if (!host || !callbacks || host->abi_version != PENGVIN_MOD_ABI_VERSION ||
+        host->size < offsetof(pengvin_host_api_t, hooks) + sizeof(host->hooks)) return false;
+    if (!host->memory.read || !host->memory.is_readable || !host->hooks.stage_patch) return false;
+    g_host = host;
+    if (host->size >= offsetof(pengvin_host_api_t, mod_dir) + sizeof(host->mod_dir) &&
+        host->mod_dir.data && host->mod_dir.len < sizeof(g_vh.mod_dir)) {
+        memcpy(g_vh.mod_dir, host->mod_dir.data, host->mod_dir.len);
+        g_vh.mod_dir[host->mod_dir.len] = '\0';
+    } else if (host->data_dir.data && host->data_dir.len < sizeof(g_vh.mod_dir)) {
+        memcpy(g_vh.mod_dir, host->data_dir.data, host->data_dir.len);
+        g_vh.mod_dir[host->data_dir.len] = '\0';
+    }
+
+    vh_log("MGV voice hook native Linux bootstrap; ABI %u.%u", PENGVIN_MOD_ABI_VERSION, PENGVIN_MOD_ABI_MINOR);
+    if (!validate_game(host->title_base)) {
+        vh_log("unsupported game image: base=%p size=0x%x timestamp=0x%x; hook not installed",
+               (void*)host->title_base, host->title_image_size, host->title_timestamp);
+        return false;
+    }
+    g_vh.img_base = host->title_base;
+    g_vh.img_size = host->title_image_size;
+    g_vh.text_lo = host->title_base + 0x1000;
+    g_vh.text_hi = host->title_base + host->title_image_size;
+    uint64_t orig = 0;
+    g_hook_slot = host->title_base + rva::WP_VTABLE + 27u*8u;
+    if (!read_u64(g_hook_slot, orig) || orig != host->title_base + rva::WP_VT27_FN) {
+        vh_log("WavePlayer vtable slot changed; refusing hook"); return false;
+    }
+    g_vh.orig_wp_vt27 = orig;
+    uint64_t replacement = (uint64_t)(uintptr_t)&vh_hook_WavePlayer_vt27;
+    if (!host->hooks.stage_patch(host->hooks.ctx, g_hook_slot,
+            (const uint8_t*)&orig, (const uint8_t*)&replacement, sizeof(replacement))) {
+        vh_log("PengVIn refused WavePlayer vtable patch"); return false;
+    }
+    vh_init_mixer();
+    callbacks->size = sizeof(*callbacks);
+    callbacks->shutdown = native_shutdown;
+    vh_log("WavePlayer vt[27] patch staged; voice mixer initialization requested");
+    return true;
+}
