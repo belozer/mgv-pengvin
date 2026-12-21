@@ -701,7 +701,7 @@ void vh_init_tv_hook() {
 #ifdef MGV_NATIVE_LINUX
         char p[MAX_PATH];
         snprintf(p, sizeof(p), "%s/tv_patch_%03u.pak",
-                 g_vh.mod_dir, n);
+                 g_vh.voice_dir, n);
 #else
         wchar_t p[MAX_PATH];
         _snwprintf_s(p, MAX_PATH, _TRUNCATE,

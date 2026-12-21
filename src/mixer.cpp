@@ -742,7 +742,7 @@ void vh_init_mixer() {
         g_slots[i].pak_buf = base + ring_bytes;
         g_slots[i].dec_mem = base + ring_bytes + PAK_WIN_SIZE;
     }
-    load_pak_from_dir(g_vh.mod_dir);
+    load_pak_from_dir(g_vh.voice_dir);
     HANDLE th = CreateThread(nullptr, 384 * 1024, decoder_thread_fn, nullptr, 0, nullptr);
     if (th) {
         SetThreadPriority(th, THREAD_PRIORITY_ABOVE_NORMAL);

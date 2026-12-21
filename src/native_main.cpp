@@ -6,6 +6,10 @@
 #include <string.h>
 #include <time.h>
 
+#include <stdlib.h>
+#include <ctype.h>
+#include <unistd.h>
+
 VoiceHookState g_vh;
 static const pengvin_host_api_t *g_host = nullptr;
 static uint64_t g_hook_slot = 0;
@@ -42,6 +46,97 @@ bool vh_stage_patch(uintptr_t addr, const uint8_t *expected,
 void vh_load_config() {}
 void vh_save_config() {}
 
+static bool init_voice_dir() {
+    const char *home = getenv("HOME");
+    if (!home || !home[0]) {
+        vh_log("voice_dir: HOME is not set");
+        return false;
+    }
+
+    char config_path[MAX_PATH];
+    snprintf(config_path, sizeof(config_path),
+             "%s/.config/PengVIn/config.toml", home);
+
+    FILE *f = fopen(config_path, "r");
+    if (!f) {
+        vh_log("voice_dir: cannot open %s", config_path);
+        return false;
+    }
+
+    char line[4096];
+    char game_dir[MAX_PATH] = {};
+    bool found = false;
+
+    while (fgets(line, sizeof(line), f)) {
+        char *p = line;
+
+        while (isspace((unsigned char)*p)) ++p;
+
+        // game — корневой параметр TOML, до первой секции.
+        if (strncmp(p, "game", 4) != 0 ||
+            (p[4] != ' ' && p[4] != '\t' && p[4] != '=')) {
+            continue;
+        }
+
+        char *eq = strchr(p, '=');
+        if (!eq) continue;
+
+        char *value = eq + 1;
+        while (isspace((unsigned char)*value)) ++value;
+
+        if (*value != '"') continue;
+        ++value;
+
+        char *end = strchr(value, '"');
+        if (!end) continue;
+
+        size_t len = (size_t)(end - value);
+        if (len == 0 || len >= sizeof(game_dir)) continue;
+
+        memcpy(game_dir, value, len);
+        game_dir[len] = '\0';
+        found = true;
+        break;
+    }
+
+    fclose(f);
+
+    if (!found) {
+        vh_log("voice_dir: game entry not found in config.toml");
+        return false;
+    }
+
+    // Убираем завершающие слеши.
+    size_t len = strlen(game_dir);
+    while (len > 0 && game_dir[len - 1] == '/') {
+        game_dir[--len] = '\0';
+    }
+
+    int n = snprintf(g_vh.voice_dir, sizeof(g_vh.voice_dir),
+                     "%s/mgv_voice", game_dir);
+
+    if (n < 0 || (size_t)n >= sizeof(g_vh.voice_dir)) {
+        g_vh.voice_dir[0] = '\0';
+        vh_log("voice_dir: resulting path is too long");
+        return false;
+    }
+
+    char idx_path[MAX_PATH];
+    n = snprintf(idx_path, sizeof(idx_path), "%s/voices.idx",
+                 g_vh.voice_dir);
+
+    if (n < 0 || (size_t)n >= sizeof(idx_path) ||
+        access(idx_path, R_OK) != 0) {
+        vh_log("voice_dir: voices.idx not found or unreadable: %s",
+               idx_path);
+        g_vh.voice_dir[0] = '\0';
+        return false;
+    }
+
+    vh_log("voice_dir: using %s", g_vh.voice_dir);
+    return true;
+}
+
 static bool read_u64(uintptr_t addr, uint64_t &v) {
     return g_host->memory.read && g_host->memory.read(addr, (uint8_t*)&v, sizeof(v));
 }
@@ -76,6 +171,8 @@ bool pengvin_mod_entry(const pengvin_host_api_t *host, pengvin_mod_callbacks_t *
         memcpy(g_vh.mod_dir, host->data_dir.data, host->data_dir.len);
         g_vh.mod_dir[host->data_dir.len] = '\0';
     }
+
+    init_voice_dir();
 
     vh_log("MGV voice hook native Linux bootstrap; ABI %u.%u", PENGVIN_MOD_ABI_VERSION, PENGVIN_MOD_ABI_MINOR);
     if (!validate_game(host->title_base)) {

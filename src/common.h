@@ -34,6 +34,7 @@ struct VoiceHookState {
     std::atomic<uint64_t> block_follows{0};
 
     char mod_dir[MAX_PATH]{};      // PengVIn mod directory (UTF-8)
+    char voice_dir[MAX_PATH]{};    // Voice archives directory (UTF-8)
 };
 
 extern VoiceHookState g_vh;
