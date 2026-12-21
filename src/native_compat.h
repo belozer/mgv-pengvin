@@ -74,4 +74,25 @@ static inline int SetThreadPriority(void*,int){return 1;}
 static inline void Sleep(DWORD ms){struct timespec t={(time_t)(ms/1000),(long)(ms%1000)*1000000L};nanosleep(&t,NULL);}
 static inline DWORD GetLastError(void){return (DWORD)errno;}
 static inline uint64_t vh_clock_us(void){struct timespec t;clock_gettime(CLOCK_MONOTONIC,&t);return (uint64_t)t.tv_sec*1000000u+(uint64_t)t.tv_nsec/1000u;}
+static inline uint64_t GetTickCount64(void) {
+    struct timespec t{};
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000ULL +
+           (uint64_t)t.tv_nsec / 1000000ULL;
+}
+
+static inline HANDLE GetCurrentProcess(void) {
+    return (HANDLE)(intptr_t)-1;
+}
+
+static inline void FlushInstructionCache(
+    HANDLE process, const void *address, size_t size
+) {
+    (void)process;
+    __builtin___clear_cache(
+        (char *)address,
+        (char *)address + size
+    );
+}
 #endif
+

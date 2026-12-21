@@ -31,6 +31,14 @@ bool vh_patch_qword(uint64_t *slot, uint64_t value) {
     if (!g_host || !g_host->memory.write) return false;
     return g_host->memory.write((uintptr_t)slot, (const uint8_t*)&value, sizeof(value));
 }
+
+bool vh_stage_patch(uintptr_t addr, const uint8_t *expected,
+                    const uint8_t *new_bytes, size_t len) {
+    if (!g_host || !g_host->hooks.stage_patch) return false;
+    return g_host->hooks.stage_patch(
+        g_host->hooks.ctx, addr, expected, new_bytes, len
+    );
+}
 void vh_load_config() {}
 void vh_save_config() {}
 
@@ -91,6 +99,7 @@ bool pengvin_mod_entry(const pengvin_host_api_t *host, pengvin_mod_callbacks_t *
         vh_log("PengVIn refused WavePlayer vtable patch"); return false;
     }
     vh_init_mixer();
+    vh_init_tv_hook();
     callbacks->size = sizeof(*callbacks);
     callbacks->shutdown = native_shutdown;
     vh_log("WavePlayer vt[27] patch staged; voice mixer initialization requested");

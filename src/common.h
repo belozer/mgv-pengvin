@@ -64,6 +64,8 @@ void vh_save_config();
 bool vh_is_rw(const void *p, size_t n = 8);
 bool vh_is_readable(const void *p, size_t n = 8);
 bool vh_patch_qword(uint64_t *slot, uint64_t value);
+bool vh_stage_patch(uintptr_t addr, const uint8_t *expected,
+                    const uint8_t *new_bytes, size_t len);
 uint64_t vh_qpc_us();
 
 void vh_init_mixer();

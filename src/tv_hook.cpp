@@ -6,6 +6,20 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(MGV_NATIVE_LINUX) && defined(__x86_64__)
+#define MGV_MS_ABI __attribute__((ms_abi))
+#else
+#define MGV_MS_ABI
+#endif
+
+using BsUnlockFn = uint32_t (MGV_MS_ABI *)(void *, uint32_t);
+using BsPauseFn  = int32_t (MGV_MS_ABI *)(void *, int32_t);
+using BsCloseFn  = void (MGV_MS_ABI *)(void *);
+
+using BinkSoundOpenFn = int (MGV_MS_ABI *)(
+    void *, uint32_t, uint32_t, uint32_t, void *
+);
+
 static constexpr uint32_t MAX_TV_PAKS = 16;
 static constexpr uint32_t TV_RING_CAP = 16384; // ~341 ms @ 48 kHz
 static constexpr uint32_t TV_RING_MASK = TV_RING_CAP - 1;
@@ -31,6 +45,19 @@ static LoadedTvEntry *g_tv_entries = nullptr;
 static uint32_t g_tv_count = 0;
 static HANDLE g_tv_fds[MAX_TV_PAKS + 1];
 
+static int32_t MGV_MS_ABI hook_bs_pause(void *bs, int32_t resume);
+
+static uint32_t MGV_MS_ABI hook_bs_unlock(
+    void *bs, uint32_t filled_bytes
+);
+
+static void MGV_MS_ABI hook_bs_close(void *bs);
+
+static int MGV_MS_ABI hook_BinkSoundOpen(
+    void *bs, uint32_t freq, uint32_t chans,
+    uint32_t flags, void *bink
+);
+
 struct TvDecBuf {
     bool in_use{false};
     int16_t *ring{nullptr};
@@ -47,9 +74,9 @@ struct TvSlot {
     void *bs{nullptr};
     const void *bink{nullptr};
     LoadedTvEntry item{};
-    uint32_t (*orig_unlock)(void *, uint32_t){nullptr};
-    int32_t (*orig_pause)(void *, int32_t){nullptr};
-    void (*orig_close)(void *){nullptr};
+    BsUnlockFn orig_unlock{nullptr};
+    BsPauseFn orig_pause{nullptr};
+    BsCloseFn orig_close{nullptr};
     int dec_buf_idx{-1};
     OpusMSDecoder *dec{nullptr};
     int16_t *ring{nullptr};
@@ -70,7 +97,6 @@ struct TvSlot {
 
 static TvSlot g_tv_slots[MAX_TV_SLOTS];
 
-typedef int (*BinkSoundOpenFn)(void *bs, uint32_t freq, uint32_t chans, uint32_t flags, void *bink);
 static BinkSoundOpenFn g_orig_bink_sound_open = nullptr;
 
 static inline uint64_t tv_now_ms() {
@@ -280,8 +306,8 @@ static uint64_t bink_frame_to_sample(const void *bink, uint32_t frame_num) {
     return (uint64_t)(frame_num - 1u) * 48000ULL * (uint64_t)fps_d / (uint64_t)fps_n;
 }
 
-static int32_t hook_bs_pause(void *bs, int32_t resume) {
-    int32_t (*orig)(void *, int32_t) = nullptr;
+static int32_t MGV_MS_ABI hook_bs_pause(void *bs, int32_t resume) {
+    BsPauseFn orig = nullptr;
     AcquireSRWLockExclusive(&g_tv_lock);
     for (uint32_t i = 0; i < MAX_TV_SLOTS; i++) {
         if (g_tv_slots[i].active.load(std::memory_order_relaxed) && g_tv_slots[i].bs == bs) {
@@ -351,7 +377,7 @@ static bool tv_acquire_decoder_locked(TvSlot *slot, uint64_t now_ms) {
     return true;
 }
 
-static uint32_t hook_bs_unlock(void *bs, uint32_t filled_bytes) {
+static uint32_t MGV_MS_ABI hook_bs_unlock(void *bs, uint32_t filled_bytes) {
 #ifdef MGV_PERF_DIAG
     uint64_t unl_t0 = vh_qpc_us();
     g_perf.tv_unlocks.fetch_add(1, std::memory_order_relaxed);
@@ -370,7 +396,7 @@ static uint32_t hook_bs_unlock(void *bs, uint32_t filled_bytes) {
     }
     uint64_t now_ms = tv_now_ms();
     slot->last_unlock_ms = now_ms;
-    uint32_t (*orig_unlock)(void *, uint32_t) = slot->orig_unlock;
+    BsUnlockFn orig_unlock = slot->orig_unlock;
     bool is_aux = slot->is_aux;
 
     if (filled_bytes > 0 && g_vh.enabled.load(std::memory_order_relaxed)) {
@@ -488,8 +514,8 @@ static uint32_t hook_bs_unlock(void *bs, uint32_t filled_bytes) {
     return orig_unlock ? orig_unlock(bs, filled_bytes) : 0;
 }
 
-static void hook_bs_close(void *bs) {
-    void (*orig)(void *) = nullptr;
+static void MGV_MS_ABI hook_bs_close(void *bs) {
+    BsCloseFn orig = nullptr;
     AcquireSRWLockExclusive(&g_tv_lock);
     for (uint32_t i = 0; i < MAX_TV_SLOTS; i++) {
         if (g_tv_slots[i].active.load(std::memory_order_relaxed) && g_tv_slots[i].bs == bs) {
@@ -525,7 +551,10 @@ static const LoadedTvEntry *find_tv_entry(uint64_t sig) {
     return nullptr;
 }
 
-static int hook_BinkSoundOpen(void *bs, uint32_t freq, uint32_t chans, uint32_t flags, void *bink) {
+static int MGV_MS_ABI hook_BinkSoundOpen(
+    void *bs, uint32_t freq, uint32_t chans,
+    uint32_t flags, void *bink
+) {
 #ifdef MGV_PERF_DIAG
     g_perf.tv_opens.fetch_add(1, std::memory_order_relaxed);
 #endif
@@ -605,9 +634,9 @@ static int hook_BinkSoundOpen(void *bs, uint32_t freq, uint32_t chans, uint32_t 
         slot->bs = bs;
         slot->bink = bink;
         slot->item = *found;
-        slot->orig_unlock = *(uint32_t (**)(void *, uint32_t))((uint8_t *)bs + 0x180);
-        slot->orig_pause = *(int32_t (**)(void *, int32_t))((uint8_t *)bs + 0x1A0);
-        slot->orig_close = *(void (**)(void *))((uint8_t *)bs + 0x1A8);
+        slot->orig_unlock = *(BsUnlockFn *)((uint8_t *)bs + 0x180);
+        slot->orig_pause = *(BsPauseFn *)((uint8_t *)bs + 0x1A0);
+        slot->orig_close = *(BsCloseFn *)((uint8_t *)bs + 0x1A8);
         *(void **)((uint8_t *)bs + 0x180) = (void *)&hook_bs_unlock;
         if (!is_aux) {
             *(void **)((uint8_t *)bs + 0x1A0) = (void *)&hook_bs_pause;
@@ -628,6 +657,7 @@ static int hook_BinkSoundOpen(void *bs, uint32_t freq, uint32_t chans, uint32_t 
     return ok;
 }
 
+#ifndef MGV_NATIVE_LINUX
 static uint64_t find_bink_dll_base(uint64_t expected_sound_open) {
     uint8_t *p = (uint8_t *)0x10000;
     MEMORY_BASIC_INFORMATION mbi;
@@ -657,6 +687,8 @@ static uint64_t find_bink_dll_base(uint64_t expected_sound_open) {
     return fallback;
 }
 
+#endif // !MGV_NATIVE_LINUX
+
 static int cmp_tv_entry(const void *a, const void *b) {
     uint64_t ha = ((const LoadedTvEntry *)a)->ent.sig_hash64;
     uint64_t hb = ((const LoadedTvEntry *)b)->ent.sig_hash64;
@@ -666,9 +698,18 @@ static int cmp_tv_entry(const void *a, const void *b) {
 void vh_init_tv_hook() {
     uint32_t cap = 0;
     for (uint32_t n = 1; n <= MAX_TV_PAKS; n++) {
+#ifdef MGV_NATIVE_LINUX
+        char p[MAX_PATH];
+        snprintf(p, sizeof(p), "%s/tv_patch_%03u.pak",
+                 g_vh.mod_dir, n);
+#else
         wchar_t p[MAX_PATH];
-        _snwprintf_s(p, MAX_PATH, _TRUNCATE, L"%s\\tv_patch_%03u.pak", g_vh.mod_dir, n);
-        HANDLE h = CreateFileW(p, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_RANDOM_ACCESS, nullptr);
+        _snwprintf_s(p, MAX_PATH, _TRUNCATE,
+                     L"%s\\tv_patch_%03u.pak", g_vh.mod_dir, n);
+#endif
+        HANDLE h = CreateFileW(p, GENERIC_READ, FILE_SHARE_READ,
+                               nullptr, OPEN_EXISTING,
+                               FILE_FLAG_RANDOM_ACCESS, nullptr);
         g_tv_fds[n] = h;
         if (h == INVALID_HANDLE_VALUE) continue;
         TvPakHeader hdr{};
@@ -727,18 +768,26 @@ void vh_init_tv_hook() {
 
     g_orig_bink_sound_open = (BinkSoundOpenFn)sound_open_fn;
 
+    uint8_t stub[12];
+    stub[0] = 0x48;
+    stub[1] = 0xB8; // movabs rax, imm64
+    uint64_t target_addr = (uint64_t)(uintptr_t)&hook_BinkSoundOpen;
+    memcpy(&stub[2], &target_addr, 8);
+    stub[10] = 0xC3; // ret
+    stub[11] = 0xCC; // int3
+
+#ifdef MGV_NATIVE_LINUX
+    if (!vh_stage_patch((uintptr_t)sys_open_fn, k_sys_open_sig,
+                        stub, sizeof(stub))) {
+        vh_log("tv_hook: PengVIn refused BinkSoundSysOpen patch");
+        return;
+    }
+#else
     DWORD old_prot = 0;
     if (!VirtualProtect(sys_open_fn, 16, PAGE_EXECUTE_READWRITE, &old_prot)) {
         vh_log("tv_hook: VirtualProtect failed on 0x5F172C0 (%lu)", GetLastError());
         return;
     }
-    uint8_t stub[12];
-    stub[0] = 0x48;
-    stub[1] = 0xB8; // movabs rax, imm64
-    uint64_t target_addr = (uint64_t)&hook_BinkSoundOpen;
-    memcpy(&stub[2], &target_addr, 8);
-    stub[10] = 0xC3; // ret
-    stub[11] = 0xCC; // int3
     memcpy(sys_open_fn, stub, sizeof(stub));
     DWORD tmp_prot = 0;
     VirtualProtect(sys_open_fn, 16, old_prot, &tmp_prot);
@@ -751,6 +800,7 @@ void vh_init_tv_hook() {
             vh_patch_qword(p_g_open, target_addr);
         }
     }
+#endif
 
     HANDLE th = CreateThread(nullptr, 256 * 1024, tv_decoder_thread_fn, nullptr, 0, nullptr);
     if (th) {
