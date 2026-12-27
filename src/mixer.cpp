@@ -96,6 +96,7 @@ struct VoiceSlot {
 
     int16_t *ring{nullptr}; // RING_CAP * 2 int16_t
     uint32_t fade_in_left{0};
+    float lim_gain{1.0f};
 
     // Decoder-thread-owned state
     OpusDecoder *dec{nullptr};
@@ -120,6 +121,7 @@ static uint32_t g_idx_blocks = 0;
 static BloomBlock *g_bloom = nullptr;
 static vh_fd g_idx_fd = VH_BAD_FD;
 static HANDLE g_idx_map = nullptr;
+static bool g_idx_in_ram = false;
 static const VoiceIdxEntry *g_idx_entries = nullptr;
 static uint32_t g_idx_count = 0;
 static vh_fd g_pak_fd = VH_BAD_FD;
@@ -285,8 +287,29 @@ static bool load_pak_from_dir(const char *dir) {
         }
 
         LARGE_INTEGER fsz{};
-        if (GetFileSizeEx(fd, &fsz) &&
-            (uint64_t)fsz.QuadPart >= sizeof(VoiceIdxHeader) + (uint64_t)hdr.count * sizeof(VoiceIdxEntry)) {
+        size_t idx_bytes = (size_t)hdr.count * sizeof(VoiceIdxEntry);
+        bool size_ok = GetFileSizeEx(fd, &fsz) &&
+                       (uint64_t)fsz.QuadPart >= sizeof(VoiceIdxHeader) + (uint64_t)idx_bytes;
+
+        // Prefer a committed RAM copy when it fits a conservative 512 MiB ceiling.
+        // This avoids random page faults from the mmap-backed index during gameplay.
+        if (size_ok && idx_bytes <= (512ULL << 20)) {
+            VoiceIdxEntry *ram_entries = (VoiceIdxEntry *)vh_heap_alloc(idx_bytes);
+            if (ram_entries) {
+                long long rd = vh_pread(fd, ram_entries, idx_bytes, sizeof(VoiceIdxHeader));
+                if (rd == (long long)idx_bytes) {
+                    g_idx_entries = ram_entries;
+                    g_idx_in_ram = true;
+                    if (g_bloom) {
+                        for (uint32_t k = 0; k < hdr.count; k++) bloom_set(ram_entries[k].hash64);
+                    }
+                } else {
+                    VirtualFree(ram_entries, 0, MEM_RELEASE);
+                }
+            }
+        }
+
+        if (!g_idx_entries && size_ok) {
             g_idx_map = CreateFileMappingW(fd, nullptr, PAGE_READONLY, 0, 0, nullptr);
             if (g_idx_map) {
                 const uint8_t *view = (const uint8_t *)MapViewOfFile(g_idx_map, FILE_MAP_READ, 0, 0, 0);
@@ -300,7 +323,7 @@ static bool load_pak_from_dir(const char *dir) {
         }
 
         // Populate in-RAM Bloom filter sequentially via ReadFile (avoids faulting 100 MB mmap into WorkingSet)
-        if (g_idx_entries && g_bloom) {
+        if (g_idx_entries && !g_idx_in_ram && g_bloom) {
             static constexpr uint32_t SCAN_BATCH = 4096;
             VoiceIdxEntry *scratch = (VoiceIdxEntry *)malloc(SCAN_BATCH * sizeof(VoiceIdxEntry));
             bool bloom_ok = (scratch != nullptr);
@@ -366,7 +389,8 @@ static bool load_pak_from_dir(const char *dir) {
     g_vh.idx_count = hdr.count;
     vh_log("loaded voices.idx (%u entries, %s, bloom=%uKB) and voices.pak",
            g_idx_count,
-           g_idx_entries ? (g_bloom ? "mmap+bloom" : "mmap") : "dir+bloom",
+           g_idx_in_ram ? (g_bloom ? "ram+bloom" : "ram") :
+               (g_idx_entries ? (g_bloom ? "mmap+bloom" : "mmap") : "dir+bloom"),
            (unsigned)((size_t)g_bloom_blocks * sizeof(BloomBlock) / 1024ULL));
     return true;
 }
@@ -757,6 +781,16 @@ static inline float clamp_audio(float x) {
         return 0.0f;
     }
     return x;
+}
+
+static inline float update_peak_limiter(float &lg, float pk) {
+    if (pk * lg > 0.95f) {
+        lg = 0.95f / pk;
+    } else if (lg < 1.0f) {
+        lg += (1.0f - lg) * 0.0005f; // ~42 ms release at 48 kHz
+        if (lg > 0.9999f) lg = 1.0f;
+    }
+    return lg;
 }
 
 static std::atomic_flag g_slot_alloc_lock = ATOMIC_FLAG_INIT;
@@ -1297,6 +1331,7 @@ uint32_t __attribute__((ms_abi)) vh_hook_WavePlayer_vt27(void *wp) {
                         slot->fut_n = 0;
                     }
                     slot->fade_in_left = 0;
+                    slot->lim_gain = 1.0f;
                     slot->decoded_samples.store(0, std::memory_order_release);
                     slot->read_pos.store(init_pos, std::memory_order_release);
                     slot->last_mixer_tick.store(mixer_tick, std::memory_order_relaxed);
@@ -1461,6 +1496,7 @@ uint32_t __attribute__((ms_abi)) vh_hook_WavePlayer_vt27(void *wp) {
             slot->seg_pak_shift = shf;
             slot->pos_base = nbase;
             slot->fade_in_left = 0;
+            slot->lim_gain = 1.0f;
             slot->decoded_samples.store(0, std::memory_order_release);
             slot->read_pos.store(init_pos, std::memory_order_release);
             slot->state.store(1, std::memory_order_release);
@@ -1640,8 +1676,13 @@ uint32_t __attribute__((ms_abi)) vh_hook_WavePlayer_vt27(void *wp) {
                 bgmL *= ramp; bgmR *= ramp; ruL *= ramp; ruR *= ramp;
                 slot->fade_in_left--;
             }
-            buf[di] = clamp_audio(buf[di] * g_en + bgmL * (1.0f - g_en) + ruL * g_ru_eff);
-            buf1[di] = clamp_audio(buf1[di] * g_en + bgmR * (1.0f - g_en) + ruR * g_ru_eff);
+            float outL = buf[di] * g_en + bgmL * (1.0f - g_en) + ruL * g_ru_eff;
+            float outR = buf1[di] * g_en + bgmR * (1.0f - g_en) + ruR * g_ru_eff;
+            float pkL = fabsf(outL), pkR = fabsf(outR);
+            float pk = (pkR > pkL) ? pkR : pkL;
+            float lg = update_peak_limiter(slot->lim_gain, pk);
+            buf[di] = clamp_audio(outL * lg);
+            buf1[di] = clamp_audio(outR * lg);
         }
         g_vh.frames_mixed.fetch_add(1, std::memory_order_relaxed);
         return orig_ret;
@@ -1712,7 +1753,8 @@ uint32_t __attribute__((ms_abi)) vh_hook_WavePlayer_vt27(void *wp) {
         } else {
             mixed = buf[di] * g_en + ru * g_ru;
         }
-        buf[di] = clamp_audio(mixed);
+        float lg = update_peak_limiter(slot->lim_gain, fabsf(mixed));
+        buf[di] = clamp_audio(mixed * lg);
     }
 
     g_vh.frames_mixed.fetch_add(1, std::memory_order_relaxed);

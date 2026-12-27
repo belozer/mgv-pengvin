@@ -92,6 +92,7 @@ struct TvSlot {
     uint32_t bk_track_idx{0};
     uint32_t bk_track_id{0};
     uint64_t last_unlock_ms{0};
+    float lim_gain{1.0f};
     std::atomic<bool> eof{false};
 };
 
@@ -297,6 +298,16 @@ static inline int16_t clamp_s16(float x) {
     return (int16_t)x;
 }
 
+static inline float tv_update_peak_limiter(float &lg, float pk) {
+    if (pk * lg > 31200.0f) {
+        lg = 31200.0f / pk;
+    } else if (lg < 1.0f) {
+        lg += (1.0f - lg) * 0.0005f;
+        if (lg > 0.9999f) lg = 1.0f;
+    }
+    return lg;
+}
+
 static uint64_t bink_frame_to_sample(const void *bink, uint32_t frame_num) {
     if (!bink || frame_num <= 1) return 0ULL;
     const uint32_t *bu32 = (const uint32_t *)bink;
@@ -487,8 +498,14 @@ static uint32_t MGV_MS_ABI hook_bs_unlock(void *bs, uint32_t filled_bytes) {
                         float bR = (float)slot->ring[ri * 4 + 1];
                         float rL = (float)slot->ring[ri * 4 + 2];
                         float rR = (float)slot->ring[ri * 4 + 3];
-                        pcm[k * 2 + 0] = clamp_s16(oL * g_en + bL * (1.0f - g_en) + rL * g_ru);
-                        pcm[k * 2 + 1] = clamp_s16(oR * g_en + bR * (1.0f - g_en) + rR * g_ru);
+                        float outL = oL * g_en + bL * (1.0f - g_en) + rL * g_ru;
+                        float outR = oR * g_en + bR * (1.0f - g_en) + rR * g_ru;
+                        float pkL = (outL < 0.0f) ? -outL : outL;
+                        float pkR = (outR < 0.0f) ? -outR : outR;
+                        float pk = (pkR > pkL) ? pkR : pkL;
+                        float lg = tv_update_peak_limiter(slot->lim_gain, pk);
+                        pcm[k * 2 + 0] = clamp_s16(outL * lg);
+                        pcm[k * 2 + 1] = clamp_s16(outR * lg);
                     } else if (g_en < 0.999f && !slot->eof.load(std::memory_order_relaxed)) {
                         pcm[k * 2 + 0] = clamp_s16((float)pcm[k * 2 + 0] * g_en);
                         pcm[k * 2 + 1] = clamp_s16((float)pcm[k * 2 + 1] * g_en);
@@ -651,6 +668,7 @@ static int MGV_MS_ABI hook_BinkSoundOpen(
                    (unsigned long long)sig, bink, frames, nopen, bk_track_idx, ntracks, bk_track_id);
         }
         *(void **)((uint8_t *)bs + 0x1A8) = (void *)&hook_bs_close;
+        slot->lim_gain = 1.0f;
         slot->active.store(true, std::memory_order_release);
     }
     ReleaseSRWLockExclusive(&g_tv_lock);
