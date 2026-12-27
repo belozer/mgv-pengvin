@@ -793,6 +793,30 @@ static inline float update_peak_limiter(float &lg, float pk) {
     return lg;
 }
 
+// RAGE uses WavePlayer::vt[27]'s uint16 return value to decide whether an audio
+// source should be virtualized. Original AWC streams can report a zero peak during
+// English zero-envelope gaps even while the replacement voice is still active.
+// Keep matched dubbed slots above the virtualization threshold during those gaps.
+static inline uint32_t compute_dub_ret_peak(void *wp, const uint8_t *wpb,
+                                            uint32_t orig_ret, float g_ru,
+                                            float frame_peak_abs) {
+    if (!(g_ru > 0.001f)) return orig_ret;
+
+    uint16_t head_peak = *(const uint16_t *)(wpb + 0xA8);
+    uint32_t floor_peak = (head_peak >= 0x4000u) ? (uint32_t)head_peak : 0x8000u;
+    if (floor_peak > 0xCB58u) floor_peak = 0xCB58u;
+
+    uint32_t mix_peak = (frame_peak_abs > 0.0f)
+                            ? (uint32_t)(fminf(frame_peak_abs, 1.0f) * 52056.0f)
+                            : 0u;
+    uint32_t want_peak = (mix_peak > floor_peak) ? mix_peak : floor_peak;
+    if (want_peak > 0xCB58u) want_peak = 0xCB58u;
+
+    uint32_t ret_peak = (want_peak > orig_ret) ? want_peak : orig_ret;
+    *(uint16_t *)((uint8_t *)wp + 0xAA) = (uint16_t)ret_peak;
+    return ret_peak;
+}
+
 static std::atomic_flag g_slot_alloc_lock = ATOMIC_FLAG_INIT;
 
 struct WpTrack {
@@ -1522,8 +1546,14 @@ uint32_t __attribute__((ms_abi)) vh_hook_WavePlayer_vt27(void *wp) {
     }
 
     uint64_t eff_base = slot->pos_base;
+    const bool keep_slot_awake = is_cs_slot ||
+        (slot->entry.channels == 1 &&
+         (slot->entry.flags & (VOICE_FLAG_ABS | VOICE_FLAG_CS_SEG)) == 0);
+    float g_ru_early = g_vh.gain_ru.load(std::memory_order_relaxed);
     if ((uint64_t)wp_ac_after <= eff_base) {
-        return orig_ret;
+        return keep_slot_awake
+                   ? compute_dub_ret_peak(wp, wpb, orig_ret, g_ru_early, 0.0f)
+                   : orig_ret;
     }
     if ((uint64_t)wp_ac_before < eff_base) {
         uint32_t skip_in = (uint32_t)(eff_base - (uint64_t)wp_ac_before);
@@ -1531,7 +1561,11 @@ uint32_t __attribute__((ms_abi)) vh_hook_WavePlayer_vt27(void *wp) {
         uint32_t skip_out = (eff_rate == 48000)
                                 ? skip_in
                                 : (tot_in > 0 ? (uint32_t)(((uint64_t)skip_in * out_count) / tot_in) : out_count);
-        if (skip_out >= out_count) return orig_ret;
+        if (skip_out >= out_count) {
+            return keep_slot_awake
+                       ? compute_dub_ret_peak(wp, wpb, orig_ret, g_ru_early, 0.0f)
+                       : orig_ret;
+        }
         out_start += skip_out;
         out_count -= skip_out;
         wp_ac_before = (uint32_t)eff_base;
@@ -1628,7 +1662,7 @@ uint32_t __attribute__((ms_abi)) vh_hook_WavePlayer_vt27(void *wp) {
             if (buf1) buf1[i] *= g_en;
         }
         slot->fade_in_left = 64;
-        return orig_ret;
+        return compute_dub_ret_peak(wp, wpb, orig_ret, g_ru, 0.0f);
     }
 
     if (start_in_chunk >= avail) {
@@ -1636,7 +1670,7 @@ uint32_t __attribute__((ms_abi)) vh_hook_WavePlayer_vt27(void *wp) {
             buf[i] *= g_en;
             if (buf1) buf1[i] *= g_en;
         }
-        return orig_ret;
+        return compute_dub_ret_peak(wp, wpb, orig_ret, g_ru, 0.0f);
     }
 
     const bool is_4ch_wp2 = (slot->entry.channels == 4 && buf1 != nullptr);
@@ -1648,6 +1682,7 @@ uint32_t __attribute__((ms_abi)) vh_hook_WavePlayer_vt27(void *wp) {
                            slot->entry.pad == 2);
     const float g_ru_eff = is_radio ? (g_ru * 1.15f) : g_ru;
 
+    float frame_peak = 0.0f;
     if (is_4ch_wp2) {
         for (uint32_t k = 0; k < out_count; k++) {
             uint32_t di = out_start + k;
@@ -1697,11 +1732,16 @@ uint32_t __attribute__((ms_abi)) vh_hook_WavePlayer_vt27(void *wp) {
             float pkL = fabsf(outL), pkR = fabsf(outR);
             float pk = (pkR > pkL) ? pkR : pkL;
             float lg = update_peak_limiter(slot->lim_gain, pk);
-            buf[di] = clamp_audio(outL * lg);
-            buf1[di] = clamp_audio(outR * lg);
+            float mixedL = clamp_audio(outL * lg);
+            float mixedR = clamp_audio(outR * lg);
+            buf[di] = mixedL;
+            buf1[di] = mixedR;
+            float cpkL = fabsf(mixedL), cpkR = fabsf(mixedR);
+            float cpk = (cpkR > cpkL) ? cpkR : cpkL;
+            if (cpk > frame_peak) frame_peak = cpk;
         }
         g_vh.frames_mixed.fetch_add(1, std::memory_order_relaxed);
-        return orig_ret;
+        return compute_dub_ret_peak(wp, wpb, orig_ret, g_ru, frame_peak);
     }
 
     for (uint32_t k = 0; k < out_count; k++) {
@@ -1770,9 +1810,12 @@ uint32_t __attribute__((ms_abi)) vh_hook_WavePlayer_vt27(void *wp) {
             mixed = buf[di] * g_en + ru * g_ru;
         }
         float lg = update_peak_limiter(slot->lim_gain, fabsf(mixed));
-        buf[di] = clamp_audio(mixed * lg);
+        float mixed_out = clamp_audio(mixed * lg);
+        buf[di] = mixed_out;
+        float cpk = fabsf(mixed_out);
+        if (cpk > frame_peak) frame_peak = cpk;
     }
 
     g_vh.frames_mixed.fetch_add(1, std::memory_order_relaxed);
-    return orig_ret;
+    return compute_dub_ret_peak(wp, wpb, orig_ret, g_ru, frame_peak);
 }
