@@ -1387,16 +1387,26 @@ uint32_t __attribute__((ms_abi)) vh_hook_WavePlayer_vt27(void *wp) {
     bool is_cs_slot = (slot->entry.channels == 2 || slot->entry.channels == 4) || ((slot->entry.flags & (VOICE_FLAG_ABS | VOICE_FLAG_CS_SEG)) != 0);
     if (is_cs_slot) {
         uint64_t cur_base = (slot->entry.flags & VOICE_FLAG_ABS) ? slot->pos_base : (uint64_t)slot->slot_u54;
-        // 1) remember a block exposed ahead of the one being played
-        if ((uint64_t)u54 > cur_base) {
-            bool known = false;
+        // 1) remember a block exposed ahead of the one being played. The WavePlayer can
+        // expose its current chunk again with a shifted u54; do not mistake that for a
+        // future block. Also refresh the cached hash if the same buffer address was reused.
+        bool is_same_cur_chunk = (p18_u64 == slot->chunk_ptr.load(std::memory_order_relaxed) &&
+                                  u34 == slot->chunk_u34.load(std::memory_order_relaxed) &&
+                                  head64 == slot->chunk_head64.load(std::memory_order_relaxed));
+        if ((uint64_t)u54 > cur_base && u54 > slot->slot_u54 && !is_same_cur_chunk) {
+            int match_k = -1;
             for (uint32_t k = 0; k < slot->fut_n; k++) {
                 if (slot->fut[k].u54 == u54 && slot->fut[k].p18 == p18_u64 && slot->fut[k].u34 == u34) {
-                    known = true;
+                    match_k = (int)k;
                     break;
                 }
             }
-            if (!known) {
+            if (match_k >= 0) {
+                if (slot->fut[match_k].head64 != head64) {
+                    slot->fut[match_k].head64 = head64;
+                    slot->fut[match_k].h = hash_chunk_64_cached(p18, u34);
+                }
+            } else {
                 uint32_t k = slot->fut_n;
                 if (k >= 3) {  // drop the earliest
                     uint32_t lo = 0;
@@ -1412,12 +1422,18 @@ uint32_t __attribute__((ms_abi)) vh_hook_WavePlayer_vt27(void *wp) {
                 slot->fut[k].h = hash_chunk_64_cached(p18, u34);
             }
         }
-        // 2) the play position reached a remembered block, or ran past the current CS segment
+        // 2) the play position reached a remembered block, or ran past the current CS segment.
+        // For absolute-time entries, keep the current entry active until its end is near;
+        // RAGE may preload a later block well before the current block should be replaced.
+        bool cur_abs_live = (slot->entry.flags & VOICE_FLAG_ABS) &&
+                            (uint64_t)wp_ac_before + 2400ULL < cur_base + (uint64_t)slot->entry.total_samples;
         int fb = -1;
-        for (uint32_t k = 0; k < slot->fut_n; k++) {
-            if ((uint64_t)slot->fut[k].u54 > cur_base && (uint64_t)wp_ac_before >= (uint64_t)slot->fut[k].u54 &&
-                (fb < 0 || slot->fut[k].u54 > slot->fut[fb].u54)) {
-                fb = (int)k;
+        if (!cur_abs_live) {
+            for (uint32_t k = 0; k < slot->fut_n; k++) {
+                if ((uint64_t)slot->fut[k].u54 > cur_base && (uint64_t)wp_ac_before >= (uint64_t)slot->fut[k].u54 &&
+                    (fb < 0 || slot->fut[k].u54 > slot->fut[fb].u54)) {
+                    fb = (int)k;
+                }
             }
         }
         bool sw = false;
