@@ -242,7 +242,6 @@ static DWORD WINAPI init_thread(LPVOID) {
     else
         vh_log("ERROR: VirtualProtect on WavePlayer vtable failed (%lu)", GetLastError());
 
-    vh_init_loading_hook();
     vh_init_tv_hook();
     vh_init_menu_sliders();
 #ifdef MGV_PERF_DIAG

@@ -72,7 +72,6 @@ uint64_t vh_qpc_us();
 void vh_init_mixer();
 uint32_t __attribute__((ms_abi)) vh_hook_WavePlayer_vt27(void *wp);
 void vh_init_menu_sliders();
-void vh_init_loading_hook();
 void vh_init_tv_hook();
 void vh_install_vfs_hooks();
 void vh_init_vfs_patch();
