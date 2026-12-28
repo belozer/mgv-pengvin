@@ -1,5 +1,6 @@
 #include "common.h"
 #include "voice_pak.h"
+#include "perf_diag.h"
 #include "pengvin_mod.h"
 #include <stdarg.h>
 #include <stdio.h>
@@ -291,6 +292,9 @@ bool pengvin_mod_entry(const pengvin_host_api_t *host, pengvin_mod_callbacks_t *
     vh_init_mixer();
     vh_init_menu_sliders();
     vh_init_tv_hook();
+#ifdef MGV_PERF_DIAG
+    vh_start_perf_diag();
+#endif
     callbacks->size = sizeof(*callbacks);
     callbacks->shutdown = native_shutdown;
     vh_log("WavePlayer vt[27] patch staged; voice mixer and Audio menu integration initialized");

@@ -2,14 +2,24 @@
 #include "common.h"
 
 #ifdef MGV_PERF_DIAG
+#ifdef _WIN32
 #include <psapi.h>
 #pragma comment(lib, "psapi.lib")
+#else
+#include <pthread.h>
+#endif
 
 struct PerfDiagCounters {
-    // Thread handles (duplicated so GetThreadTimes works safely)
+    // Windows stores duplicated thread handles; Linux stores pthread_t values.
+#ifdef _WIN32
     std::atomic<HANDLE> h_dec_thread{nullptr};
     std::atomic<HANDLE> h_tv_dec_thread{nullptr};
     std::atomic<HANDLE> h_menu_thread{nullptr};
+#else
+    std::atomic<uintptr_t> h_dec_thread{0};
+    std::atomic<uintptr_t> h_tv_dec_thread{0};
+    std::atomic<uintptr_t> h_menu_thread{0};
+#endif
 
     // Audio mixer hook (vh_hook_WavePlayer_vt27)
     std::atomic<uint64_t> vt27_calls{0};
@@ -87,6 +97,7 @@ static inline void perf_update_max(std::atomic<uint64_t> &target, uint64_t val) 
     while (val > cur && !target.compare_exchange_weak(cur, val, std::memory_order_relaxed)) {}
 }
 
+#ifdef _WIN32
 static inline void perf_register_self_thread(std::atomic<HANDLE> &slot) {
     HANDLE dup = nullptr;
     if (DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &dup,
@@ -94,6 +105,11 @@ static inline void perf_register_self_thread(std::atomic<HANDLE> &slot) {
         slot.store(dup, std::memory_order_release);
     }
 }
+#else
+static inline void perf_register_self_thread(std::atomic<uintptr_t> &slot) {
+    slot.store((uintptr_t)pthread_self(), std::memory_order_release);
+}
+#endif
 
 void vh_start_perf_diag();
 
