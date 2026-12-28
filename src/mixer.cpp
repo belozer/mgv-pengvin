@@ -80,6 +80,7 @@ struct VoiceSlot {
     uint32_t match_id{0};
     uint32_t blocked_pkt_ns{960};
     bool fast_skipping{false};
+    std::atomic<bool> is_virtualized{false};
 
     VoiceIdxEntry entry{};
     uint64_t seg_rel_lo{0};
@@ -911,6 +912,92 @@ static bool resolve_cutscene_or_base_entry(uint64_t h, uint32_t u54, uint32_t wp
     return find_entry(h, out_ent);
 }
 
+// RAGE may temporarily remove a WavePlayer from the physical mixer pool while its
+// timeline continues advancing. Keep the matching dubbed slot warm and move its
+// decoder read position forward even though there is no output buffer to mix into.
+static void track_virtualized_wp_slot(void *wp, const uint8_t *wpb, uint16_t wp_ch,
+                                      uint32_t &io_ret, uint32_t orig_ret) {
+    if (*(const int16_t *)(wpb + 0x68) == -1 || *(const int16_t *)(wpb + 0x6A) == -1) return;
+
+    const uint64_t wp_u64 = (uint64_t)wp;
+    VoiceSlot *vslot = nullptr;
+    for (int i = 0; i < MAX_SLOTS; ++i) {
+        if (g_slot_wp[i].load(std::memory_order_relaxed) != wp_u64) continue;
+        const uint32_t st = g_slots[i].state.load(std::memory_order_acquire);
+        if (st != 0 && g_slots[i].wp_ptr.load(std::memory_order_relaxed) == wp_u64) {
+            vslot = &g_slots[i];
+            break;
+        }
+    }
+    if (!vslot) return;
+
+    uint32_t v_ac = *(const uint32_t *)(wpb + 0xAC);
+    const float v_frac = *(const float *)(wpb + 0xB0);
+    uint32_t v_dc = *(const uint32_t *)(wpb + 0xDC);
+    if (wp_ch == 2) {
+        v_ac >>= 1;
+        v_dc >>= 1;
+    }
+    if (vslot->wp_total_dc > 0 && v_dc > 0 && v_dc != vslot->wp_total_dc) return;
+
+    const uint32_t prev_lac = vslot->last_wp_ac.load(std::memory_order_relaxed);
+    if (v_ac + 512u < prev_lac) return;
+    vslot->is_virtualized.store(true, std::memory_order_relaxed);
+    const bool advancing = v_ac > prev_lac;
+
+    bool still_has_dub = false;
+    const uint64_t eff_base = vslot->pos_base;
+    if ((uint64_t)v_ac <= eff_base) {
+        still_has_dub = true;
+    } else {
+        const uint64_t rel = (uint64_t)v_ac - eff_base;
+        if (rel < vslot->seg_rel_lo) {
+            still_has_dub = true;
+        } else {
+            const uint64_t v_pos = (rel - vslot->seg_rel_lo) + vslot->seg_pak_shift;
+            vslot->read_pos.store(v_pos, std::memory_order_release);
+            const uint32_t sst = vslot->state.load(std::memory_order_acquire);
+            const uint64_t avail = vslot->decoded_samples.load(std::memory_order_acquire);
+            const uint32_t rcap = (vslot->entry.channels == 4) ? RING_CAP_4CH : RING_CAP;
+            if (v_pos < (uint64_t)vslot->entry.total_samples && !(sst == 3 && v_pos >= avail)) {
+                still_has_dub = true;
+                if (advancing && sst == 2 && avail < v_pos + (rcap >> 1)) wake_decoder();
+            }
+        }
+    }
+
+    const uint64_t ag = g_vh.img_base
+        ? *(const uint64_t *)(g_vh.img_base + rva::AUDIO_GLOBALS_PTR) : 0ULL;
+    const uint32_t mixer_tick = (ag >= 0x10000ULL)
+        ? *(const uint32_t *)(ag + 0x1548) : 0u;
+    if (mixer_tick != 0u && advancing) {
+        if (still_has_dub) vslot->last_mixer_tick.store(mixer_tick, std::memory_order_relaxed);
+        const uint32_t set_idx = (uint32_t)((wp_u64 >> 6) ^ (wp_u64 >> 18)) & (WP_TRACK_SETS - 1u);
+        SpinLockGuard tr_guard(g_wp_locks[set_idx & (WP_LOCK_SHARDS - 1u)].flag);
+        WpTrack *set = g_wp_track[set_idx];
+        WpTrack *hit = nullptr;
+        WpTrack *empty = nullptr;
+        WpTrack *oldest = &set[0];
+        for (int w = 0; w < 4; ++w) {
+            if (set[w].wp == wp_u64) { hit = &set[w]; break; }
+            if (set[w].wp == 0 && !empty) empty = &set[w];
+            if ((uint32_t)(mixer_tick - set[w].last_tick) >
+                (uint32_t)(mixer_tick - oldest->last_tick)) oldest = &set[w];
+        }
+        WpTrack *tr = hit ? hit : (empty ? empty : oldest);
+        tr->wp = wp_u64;
+        tr->last_ac = v_ac;
+        tr->last_frac = v_frac;
+        tr->last_tick = mixer_tick;
+    }
+    vslot->last_wp_ac.store(v_ac, std::memory_order_relaxed);
+
+    if (advancing && still_has_dub) {
+        const float g_ru = g_vh.gain_ru.load(std::memory_order_relaxed);
+        io_ret = compute_dub_ret_peak(wp, wpb, orig_ret, g_ru, 0.0f);
+    }
+}
+
 uint32_t __attribute__((ms_abi)) vh_hook_WavePlayer_vt27(void *wp) {
     typedef uint32_t (__attribute__((ms_abi)) *Vt27Fn)(void *);
     Vt27Fn orig = (Vt27Fn)g_vh.orig_wp_vt27;
@@ -945,7 +1032,11 @@ uint32_t __attribute__((ms_abi)) vh_hook_WavePlayer_vt27(void *wp) {
     uint16_t wp_ch = *(const uint16_t *)(wpb + 0x78);
     if (wp_ch != 1 && wp_ch != 2) return orig_ret;
     const uint8_t *src = *(const uint8_t *const *)(wpb + 0x60);
-    if (!src || ((uintptr_t)src & 7) != 0 || (uintptr_t)src < 0x10000ULL || *(const uint32_t *)(src + 0x08) != 0x0B) return orig_ret;
+    if (!src || ((uintptr_t)src & 7) != 0 || (uintptr_t)src < 0x10000ULL || *(const uint32_t *)(src + 0x08) != 0x0B) {
+        uint32_t vret = orig_ret;
+        track_virtualized_wp_slot(wp, wpb, wp_ch, vret, orig_ret);
+        return vret;
+    }
 
     // Xbox build: globals are plain qwords in the image (PS5 found them by vtable scan)
     uint64_t ag = *(const uint64_t *)(g_vh.img_base + rva::AUDIO_GLOBALS_PTR);
@@ -964,13 +1055,22 @@ uint32_t __attribute__((ms_abi)) vh_hook_WavePlayer_vt27(void *wp) {
     }
 
     uint16_t ch_slot = *(const uint16_t *)(wpb + 0x08);
-    if (ch_slot == 0xFFFF || (uint32_t)ch_slot >= max_ch_slots) return orig_ret;
     uint16_t ch_slot1 = (wp_ch == 2) ? *(const uint16_t *)(wpb + 0x0A) : 0xFFFF;
-    if (wp_ch == 2 && (ch_slot1 == 0xFFFF || (uint32_t)ch_slot1 >= max_ch_slots)) return orig_ret;
+    const bool is_virt_call = (ch_slot == 0xFFFF || (uint32_t)ch_slot >= max_ch_slots ||
+                               (wp_ch == 2 && (ch_slot1 == 0xFFFF || (uint32_t)ch_slot1 >= max_ch_slots)));
+    if (is_virt_call && (*(const int16_t *)(wpb + 0x68) == -1 ||
+                         *(const int16_t *)(wpb + 0x6A) == -1)) return orig_ret;
 
     const uint8_t *p18 = *(const uint8_t *const *)(src + 0x18);
     uint32_t u34 = *(const uint32_t *)(src + 0x34);
-    if (!p18 || (uintptr_t)p18 < 0x10000ULL || u34 < 8 || u34 > (64u << 20)) return orig_ret;
+    if (!p18 || (uintptr_t)p18 < 0x10000ULL || u34 < 8 || u34 > (64u << 20)) {
+        if (is_virt_call) {
+            uint32_t vret = orig_ret;
+            track_virtualized_wp_slot(wp, wpb, wp_ch, vret, orig_ret);
+            return vret;
+        }
+        return orig_ret;
+    }
     if (g_vh.opus_frames_seen.load(std::memory_order_relaxed) < 10000ULL) {
         g_vh.opus_frames_seen.fetch_add(1, std::memory_order_relaxed);
     }
@@ -1149,6 +1249,11 @@ uint32_t __attribute__((ms_abi)) vh_hook_WavePlayer_vt27(void *wp) {
                 wp_total_dc > 0 && wp_total_dc == g_slots[i].wp_total_dc &&
                 (wp_ac_before + 512u >= prev_last_ac) &&
                 (wp_ac_before < wp_total_dc)) {
+                g_slots[i].chunk_ptr.store(p18_u64, std::memory_order_relaxed);
+                g_slots[i].chunk_u34.store(u34, std::memory_order_relaxed);
+                if (wp_ac_before == 0 && u54 == 0)
+                    g_slots[i].chunk_head64.store(head64, std::memory_order_relaxed);
+                g_slots[i].wp_total_dc = wp_total_dc;
                 slot = &g_slots[i];
                 break;
             }
@@ -1183,6 +1288,7 @@ uint32_t __attribute__((ms_abi)) vh_hook_WavePlayer_vt27(void *wp) {
             return orig_ret;
         }
         uint64_t h = hash_chunk_64_cached(p18, u34);
+        const uint64_t orig_chunk_h = h;
         VoiceIdxEntry ent{};
         bool has_any_cs = false;
         uint64_t rel_pos = (wp_ac_before >= u54) ? (uint64_t)(wp_ac_before - u54) : 0ULL;
@@ -1201,7 +1307,72 @@ uint32_t __attribute__((ms_abi)) vh_hook_WavePlayer_vt27(void *wp) {
                 found = true;
             }
         }
-        if (!found) {
+        bool preloaded_from_unindexed = false;
+        if (!found && wp_ch == 1 && u54 > 0) {
+            uint64_t pk = orig_chunk_h;
+            for (int d = 1; d <= 3; ++d) {
+                pk = hash_cs_prev_64(pk);
+                VoiceIdxEntry pe{};
+                if (find_entry(pk, pe) &&
+                    (pe.flags & (VOICE_FLAG_ABS | VOICE_FLAG_STEREO_WP)) == VOICE_FLAG_ABS) {
+                    const uint64_t pbase = (uint64_t)pe.sample_rate * 960ULL;
+                    if ((uint64_t)wp_ac_before >= pbase &&
+                        (uint64_t)wp_ac_before < pbase + (uint64_t)pe.total_samples) {
+                        ent = pe;
+                        h = pk;
+                        found = true;
+                        preloaded_from_unindexed = true;
+                        break;
+                    }
+                }
+            }
+        }
+        // A camera cut can create a new WavePlayer while the old one still owns the
+        // active ABS voice. Adopt that warm slot even when the newly preloaded chunk
+        // has no direct index entry of its own.
+        if (!found && wp_ch == 1 && u54 > wp_ac_before && wp_total_dc > 0 && !same_wp_slot) {
+            VoiceSlot *adopt = nullptr;
+            int adopt_matches = 0;
+            for (int i = 0; i < MAX_SLOTS; ++i) {
+                VoiceSlot *cand = &g_slots[i];
+                if (cand->state.load(std::memory_order_acquire) == 0) continue;
+                if ((cand->entry.flags & (VOICE_FLAG_ABS | VOICE_FLAG_STEREO_WP)) != VOICE_FLAG_ABS) continue;
+                if (cand->wp_total_dc != wp_total_dc) continue;
+                if ((uint64_t)wp_ac_before < cand->pos_base ||
+                    (uint64_t)wp_ac_before + 2400ULL >= cand->pos_base + (uint64_t)cand->entry.total_samples) continue;
+                const uint32_t ho_ac = cand->last_wp_ac.load(std::memory_order_relaxed);
+                const uint32_t c_tick = cand->last_mixer_tick.load(std::memory_order_relaxed);
+                const uint64_t c_wp = cand->wp_ptr.load(std::memory_order_relaxed);
+                if (c_tick == mixer_tick) {
+                    if (c_wp != 0 && !(wp_ac_before + 32u >= ho_ac && wp_ac_after > ho_ac)) continue;
+                } else {
+                    const uint32_t age = (uint32_t)(mixer_tick - c_tick);
+                    if (age > 16u || wp_ac_before + 4096u < ho_ac || wp_ac_before > ho_ac + 240000u) continue;
+                }
+                adopt = cand;
+                ++adopt_matches;
+            }
+            if (adopt_matches == 1 && adopt) {
+                const uint32_t prev_ho = adopt->last_wp_ac.load(std::memory_order_relaxed);
+                {
+                    SpinLockGuard st_guard(adopt->state_lock);
+                    adopt->wp_ptr.store(wp_u64, std::memory_order_relaxed);
+                    g_slot_wp[adopt - g_slots].store(wp_u64, std::memory_order_relaxed);
+                    adopt->is_virtualized.store(is_virt_call, std::memory_order_relaxed);
+                    adopt->last_wp_ac.store(wp_ac_after, std::memory_order_relaxed);
+                    adopt->last_mixer_tick.store(mixer_tick, std::memory_order_relaxed);
+                }
+                slot = adopt;
+                static std::atomic<uint32_t> unindexed_handoff_logs{0};
+                const uint32_t un = unindexed_handoff_logs.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (un <= 15) {
+                    vh_log("CS_HANDOFF_UNIDX #%u: wp=0x%llx unidx_h=0x%llx prev_ac=%u ac=%u->%u",
+                           un, (unsigned long long)wp_u64, (unsigned long long)orig_chunk_h,
+                           prev_ho, wp_ac_before, wp_ac_after);
+                }
+            }
+        }
+        if (!found && !slot) {
             if (!has_any_cs) {
                 g_vh.cache_misses.fetch_add(1, std::memory_order_relaxed);
                 uint32_t slot_w = 0;
@@ -1228,8 +1399,9 @@ uint32_t __attribute__((ms_abi)) vh_hook_WavePlayer_vt27(void *wp) {
             return orig_ret;
         }
 
-        bool have_preload = false;
-        uint64_t preload_h = h;
+        if (!slot) {
+        bool have_preload = preloaded_from_unindexed;
+        uint64_t preload_h = orig_chunk_h;
         uint32_t preload_u54 = u54;
         if (wp_ac_after <= u54 && !(ent.flags & VOICE_FLAG_ABS)) {
             return orig_ret;
@@ -1271,10 +1443,98 @@ uint32_t __attribute__((ms_abi)) vh_hook_WavePlayer_vt27(void *wp) {
                     break;
                 }
             }
-            if (cur_wp_slot &&
-                cur_wp_slot->entry.pak_offset == ent.pak_offset &&
-                cur_wp_slot->slot_u54 == u54 &&
-                cur_wp_slot->seg_rel_lo == new_seg_rel_lo) {
+            const uint64_t ent_base = (ent.flags & VOICE_FLAG_ABS)
+                ? (uint64_t)ent.sample_rate * 960ULL : (uint64_t)u54;
+            VoiceSlot *handoff_slot = nullptr;
+            if ((ent.flags & (VOICE_FLAG_ABS | VOICE_FLAG_CS_SEG)) != 0) {
+                const uint32_t max_fwd_gap = (ent.flags & VOICE_FLAG_ABS) ? 240000u : 96000u;
+                uint32_t best_dist = UINT32_MAX;
+                for (int i = 0; i < MAX_SLOTS; ++i) {
+                    VoiceSlot *cand = &g_slots[i];
+                    if (cand == cur_wp_slot || cand->state.load(std::memory_order_acquire) == 0) continue;
+                    if (cand->entry.pak_offset != ent.pak_offset || cand->entry.flags != ent.flags ||
+                        cand->entry.pad != ent.pad || cand->pos_base != ent_base ||
+                        cand->seg_rel_lo != new_seg_rel_lo) continue;
+                    const uint32_t ho_ac = cand->last_wp_ac.load(std::memory_order_relaxed);
+                    const uint32_t cand_tick = cand->last_mixer_tick.load(std::memory_order_relaxed);
+                    if (cand_tick == mixer_tick) {
+                        if (cand->wp_ptr.load(std::memory_order_relaxed) != 0 &&
+                            !(wp_ac_before + 32u >= ho_ac && wp_ac_after > ho_ac)) continue;
+                    } else {
+                        const uint32_t age = (uint32_t)(mixer_tick - cand_tick);
+                        if (age > 16u || wp_ac_before + 4096u < ho_ac ||
+                            wp_ac_before > ho_ac + max_fwd_gap) continue;
+                    }
+                    const uint32_t dist = (wp_ac_before >= ho_ac)
+                        ? (wp_ac_before - ho_ac) : (ho_ac - wp_ac_before);
+                    if (dist < best_dist) { best_dist = dist; handoff_slot = cand; }
+                }
+            }
+
+            if (handoff_slot) {
+                if (cur_wp_slot && cur_wp_slot != handoff_slot) {
+                    SpinLockGuard old_guard(cur_wp_slot->state_lock);
+                    const uint32_t old_tick = cur_wp_slot->last_mixer_tick.load(std::memory_order_relaxed);
+                    const uint32_t old_age = (uint32_t)(mixer_tick - old_tick);
+                    const bool old_warm_cs =
+                        ((cur_wp_slot->entry.flags & (VOICE_FLAG_ABS | VOICE_FLAG_CS_SEG)) != 0) &&
+                        old_age < 16u;
+                    cur_wp_slot->wp_ptr.store(0, std::memory_order_relaxed);
+                    g_slot_wp[cur_wp_slot - g_slots].store(0, std::memory_order_relaxed);
+                    if (!old_warm_cs) {
+                        cur_wp_slot->generation.fetch_add(1, std::memory_order_acq_rel);
+                        cur_wp_slot->state.store(0, std::memory_order_release);
+                        cur_wp_slot->chunk_ptr.store(0, std::memory_order_relaxed);
+                    }
+                }
+                {
+                    SpinLockGuard st_guard(handoff_slot->state_lock);
+                    handoff_slot->wp_ptr.store(wp_u64, std::memory_order_relaxed);
+                    g_slot_wp[handoff_slot - g_slots].store(wp_u64, std::memory_order_relaxed);
+                    if (!have_preload) {
+                        handoff_slot->chunk_ptr.store(p18_u64, std::memory_order_relaxed);
+                        handoff_slot->chunk_u34.store(u34, std::memory_order_relaxed);
+                        handoff_slot->chunk_head64.store(head64, std::memory_order_relaxed);
+                        handoff_slot->slot_u54 = u54;
+                        handoff_slot->blk_h = h;
+                    } else if (preload_u54 > handoff_slot->slot_u54) {
+                        int mk = -1;
+                        for (uint32_t k = 0; k < handoff_slot->fut_n; ++k) {
+                            if (handoff_slot->fut[k].u54 == preload_u54) { mk = (int)k; break; }
+                        }
+                        if (mk < 0) {
+                            if (handoff_slot->fut_n < 3) {
+                                mk = (int)(handoff_slot->fut_n++);
+                            } else {
+                                uint32_t lo_k = 0;
+                                for (uint32_t j = 1; j < 3; ++j)
+                                    if (handoff_slot->fut[j].u54 < handoff_slot->fut[lo_k].u54) lo_k = j;
+                                mk = (int)lo_k;
+                            }
+                        }
+                        handoff_slot->fut[mk].p18 = p18_u64;
+                        handoff_slot->fut[mk].head64 = head64;
+                        handoff_slot->fut[mk].h = preload_h;
+                        handoff_slot->fut[mk].u34 = u34;
+                        handoff_slot->fut[mk].u54 = preload_u54;
+                    }
+                    handoff_slot->wp_total_dc = wp_total_dc;
+                    handoff_slot->is_virtualized.store(is_virt_call, std::memory_order_relaxed);
+                    handoff_slot->last_wp_ac.store(wp_ac_after, std::memory_order_relaxed);
+                    handoff_slot->last_mixer_tick.store(mixer_tick, std::memory_order_relaxed);
+                }
+                slot = handoff_slot;
+                static std::atomic<uint32_t> handoff_logs{0};
+                const uint32_t hn = handoff_logs.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (hn <= 25) {
+                    vh_log("CS_HANDOFF #%u: wp=0x%llx hash=0x%llx ac=%u->%u virt=%u",
+                           hn, (unsigned long long)wp_u64, (unsigned long long)h,
+                           wp_ac_before, wp_ac_after, is_virt_call ? 1u : 0u);
+                }
+            } else if (cur_wp_slot &&
+                       cur_wp_slot->entry.pak_offset == ent.pak_offset &&
+                       cur_wp_slot->slot_u54 == u54 &&
+                       cur_wp_slot->seg_rel_lo == new_seg_rel_lo) {
                 cur_wp_slot->chunk_ptr.store(p18_u64, std::memory_order_relaxed);
                 cur_wp_slot->chunk_u34.store(u34, std::memory_order_relaxed);
                 cur_wp_slot->chunk_head64.store(head64, std::memory_order_relaxed);
@@ -1283,35 +1543,45 @@ uint32_t __attribute__((ms_abi)) vh_hook_WavePlayer_vt27(void *wp) {
                 if (cur_wp_slot) {
                     slot = cur_wp_slot;
                 } else {
+                    const bool incoming_prio = (ent.channels >= 2) ||
+                        ((ent.flags & (VOICE_FLAG_ABS | VOICE_FLAG_CS_SEG)) != 0);
                     int free_idx = -1;
                     int eof_idx = -1;
                     uint32_t eof_best_age = 0;
                     int stale_idx = -1;
                     uint32_t stale_best_age = 0;
-                    int oldest_idx = -1;
-                    uint32_t oldest_age = 0;
+                    int virt_mono_idx = -1;
+                    uint32_t virt_mono_age = 0;
+                    int preempt_mono_idx = -1;
+                    uint32_t preempt_mono_age = 0;
                     for (int i = 0; i < MAX_SLOTS; i++) {
-                        uint32_t st = g_slots[i].state.load(std::memory_order_acquire);
-                        if (st == 0) {
-                            free_idx = i;
-                            break;
+                        const uint32_t st = g_slots[i].state.load(std::memory_order_acquire);
+                        if (st == 0) { free_idx = i; break; }
+                        const uint32_t age = (uint32_t)(mixer_tick -
+                            g_slots[i].last_mixer_tick.load(std::memory_order_relaxed));
+                        const VoiceIdxEntry &se = g_slots[i].entry;
+                        const bool slot_prio = (se.channels >= 2) ||
+                            ((se.flags & (VOICE_FLAG_ABS | VOICE_FLAG_CS_SEG)) != 0);
+                        if (st == 3 && age >= 2u && age >= eof_best_age) {
+                            eof_best_age = age; eof_idx = i;
                         }
-                        uint32_t st_tick = g_slots[i].last_mixer_tick.load(std::memory_order_relaxed);
-                        uint32_t age = (uint32_t)(mixer_tick - st_tick);
-                        if (st == 3 && age >= 2 && age >= eof_best_age) {
-                            eof_best_age = age;
-                            eof_idx = i;
+                        const uint32_t min_stale = slot_prio ? 16u : 8u;
+                        if (age >= min_stale && age >= stale_best_age) {
+                            stale_best_age = age; stale_idx = i;
                         }
-                        if (age >= 4 && age >= stale_best_age) {
-                            stale_best_age = age;
-                            stale_idx = i;
+                        if (!slot_prio && g_slots[i].is_virtualized.load(std::memory_order_relaxed) &&
+                            age > virt_mono_age) {
+                            virt_mono_age = age; virt_mono_idx = i;
                         }
-                        if (age >= 1 && age > oldest_age) {
-                            oldest_age = age;
-                            oldest_idx = i;
+                        if (incoming_prio && !slot_prio && age > preempt_mono_age) {
+                            preempt_mono_age = age; preempt_mono_idx = i;
                         }
                     }
-                    int best = (free_idx >= 0) ? free_idx : ((eof_idx >= 0) ? eof_idx : ((stale_idx >= 0) ? stale_idx : oldest_idx));
+                    const int best = (free_idx >= 0) ? free_idx :
+                        (eof_idx >= 0) ? eof_idx :
+                        (stale_idx >= 0) ? stale_idx :
+                        (virt_mono_idx >= 0) ? virt_mono_idx :
+                        (incoming_prio ? preempt_mono_idx : -1);
                     if (best < 0) {
                         static std::atomic<uint32_t> pool_warns{0};
                         uint32_t pw = pool_warns.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -1356,6 +1626,7 @@ uint32_t __attribute__((ms_abi)) vh_hook_WavePlayer_vt27(void *wp) {
                     }
                     slot->fade_in_left = 0;
                     slot->lim_gain = 1.0f;
+                    slot->is_virtualized.store(is_virt_call, std::memory_order_relaxed);
                     slot->decoded_samples.store(0, std::memory_order_release);
                     slot->read_pos.store(init_pos, std::memory_order_release);
                     slot->last_mixer_tick.store(mixer_tick, std::memory_order_relaxed);
@@ -1403,8 +1674,10 @@ uint32_t __attribute__((ms_abi)) vh_hook_WavePlayer_vt27(void *wp) {
                 }
             }
         }
+        } // if (!slot): skip reinitialization after an unindexed WavePlayer handoff.
     }
 
+    slot->is_virtualized.store(is_virt_call, std::memory_order_relaxed);
     slot->last_wp_ac.store(wp_ac_after, std::memory_order_relaxed);
     slot->last_mixer_tick.store(mixer_tick, std::memory_order_relaxed);
 
@@ -1545,6 +1818,50 @@ uint32_t __attribute__((ms_abi)) vh_hook_WavePlayer_vt27(void *wp) {
         }
     }
 
+    if (is_virt_call) {
+        slot->is_virtualized.store(true, std::memory_order_relaxed);
+        slot->last_wp_ac.store(wp_ac_after, std::memory_order_relaxed);
+        const uint64_t v_base = slot->pos_base;
+        bool still_has_dub = false;
+        if ((uint64_t)wp_ac_after <= v_base) {
+            still_has_dub = true;
+        } else {
+            const uint64_t v_rel = (uint64_t)wp_ac_after - v_base;
+            if (v_rel < slot->seg_rel_lo) {
+                still_has_dub = true;
+            } else {
+                const uint64_t v_pos = (v_rel - slot->seg_rel_lo) + slot->seg_pak_shift;
+                slot->read_pos.store(v_pos, std::memory_order_release);
+                uint32_t vsst = slot->state.load(std::memory_order_acquire);
+                uint64_t vavail = slot->decoded_samples.load(std::memory_order_acquire);
+                const uint32_t vrcap = (slot->entry.channels == 4) ? RING_CAP_4CH : RING_CAP;
+                if ((vsst == 2 || vsst == 3) && v_pos + vrcap <= vavail) {
+                    {
+                        SpinLockGuard st_guard(slot->state_lock);
+                        slot->generation.fetch_add(1, std::memory_order_acq_rel);
+                        slot->decoded_samples.store(0, std::memory_order_release);
+                        slot->read_pos.store(v_pos, std::memory_order_release);
+                        slot->state.store(1, std::memory_order_release);
+                    }
+                    wake_decoder();
+                    vsst = 1;
+                    vavail = 0;
+                }
+                if (v_pos < (uint64_t)slot->entry.total_samples && !(vsst == 3 && v_pos >= vavail)) {
+                    still_has_dub = true;
+                    if (vsst == 1 || (vsst == 2 && vavail < v_pos + (vrcap >> 1))) wake_decoder();
+                }
+            }
+        }
+        if (still_has_dub) {
+            slot->last_mixer_tick.store(mixer_tick, std::memory_order_relaxed);
+            const float g_ru_v = g_vh.gain_ru.load(std::memory_order_relaxed);
+            return compute_dub_ret_peak(wp, wpb, orig_ret, g_ru_v, 0.0f);
+        }
+        return orig_ret;
+    }
+
+    slot->is_virtualized.store(false, std::memory_order_relaxed);
     uint64_t eff_base = slot->pos_base;
     const bool keep_slot_awake = is_cs_slot ||
         (slot->entry.channels == 1 &&
