@@ -35,7 +35,7 @@ alignas(8) static uint8_t g_ru_member_data[48];
 alignas(8) static uint8_t g_en_member_data[48];
 
 static void *g_dlg_ui_obj = nullptr;
-typedef const void *(*GetAttrFn)(void *self, uint32_t attr_id);
+typedef const void *(MGV_GAME_ABI *GetAttrFn)(void *self, uint32_t attr_id);
 static GetAttrFn g_orig_dlg_ui_get_attr = nullptr;
 static uint64_t g_ru_ui_vt[8];
 static uint64_t g_en_ui_vt[8];
@@ -43,7 +43,7 @@ static void *g_ru_ui_obj[2] = {g_ru_ui_vt, nullptr};
 static void *g_en_ui_obj[2] = {g_en_ui_vt, nullptr};
 
 static uint64_t g_member_vt[8];
-static uint64_t noop_member_fn() { return 0; }
+static uint64_t MGV_GAME_ABI noop_member_fn() { return 0; }
 
 struct CTextDirectEntry {
     uint64_t vtable;
@@ -73,8 +73,10 @@ static uint32_t g_last_pool_stride = 0;
 static uint32_t g_last_pool_cap = 0;
 static uint32_t g_last_prd0_idx = 0xFFFFFFFFu;
 static uint64_t g_last_ctext_fail_us = 0;
+#ifdef _WIN32
 static std::atomic<bool> g_cfg_dirty{false};
 static HANDLE g_cfg_ev = nullptr;
+#endif
 static SRWLOCK g_ctext_mx = SRWLOCK_INIT;
 static SRWLOCK g_ps_mx = SRWLOCK_INIT;
 static bool ensure_ctext_injected();
@@ -96,28 +98,53 @@ static const void *ui_get_attr(bool ru, uint32_t attr_id) {
     if (*res == 10u) return &g_slider_max_40;
     return res;
 }
-static const void *hook_ru_ui_get_attr(void *, uint32_t a) { return ui_get_attr(true, a); }
-static const void *hook_en_ui_get_attr(void *, uint32_t a) { return ui_get_attr(false, a); }
+static const void *MGV_GAME_ABI hook_ru_ui_get_attr(void *, uint32_t a) { return ui_get_attr(true, a); }
+static const void *MGV_GAME_ABI hook_en_ui_get_attr(void *, uint32_t a) { return ui_get_attr(false, a); }
 
 static int32_t clamp_slider(float gain) {
     int32_t v = (int32_t)(gain * 20.0f + 0.5f);
     return v < 0 ? 0 : (v > 40 ? 40 : v);
 }
 
-static void store_from_slider(void *m, const char *) {
-    if (m == (void *)g_ru_member) g_vh.gain_ru.store((float)g_slider_ru_i32 * 0.05f, std::memory_order_relaxed);
-    else g_vh.gain_en.store((float)g_slider_en_i32 * 0.05f, std::memory_order_relaxed);
-    g_cfg_dirty.store(true, std::memory_order_release);
-    if (g_cfg_ev) SetEvent(g_cfg_ev);
+static inline int32_t *value_of(void *m) { return (m == (void *)g_ru_member) ? &g_slider_ru_i32 : &g_slider_en_i32; }
+static inline int32_t load_slider_value(void *m) {
+#ifdef _WIN32
+    return *value_of(m);
+#else
+    return __atomic_load_n(value_of(m), __ATOMIC_RELAXED);
+#endif
+}
+static inline void set_slider_value(void *m, int32_t value) {
+#ifdef _WIN32
+    *value_of(m) = value;
+#else
+    __atomic_store_n(value_of(m), value, __ATOMIC_RELAXED);
+#endif
 }
 
-static inline int32_t *value_of(void *m) { return (m == (void *)g_ru_member) ? &g_slider_ru_i32 : &g_slider_en_i32; }
+void vh_menu_sync_gain(bool russian, float gain) {
+    void *member = russian ? (void *)g_ru_member : (void *)g_en_member;
+    set_slider_value(member, clamp_slider(gain));
+}
+
+static void store_from_slider(void *m, const char *) {
+    const bool russian = (m == (void *)g_ru_member);
+    const float gain = (float)load_slider_value(m) * 0.05f;
+#ifdef _WIN32
+    if (russian) g_vh.gain_ru.store(gain, std::memory_order_relaxed);
+    else g_vh.gain_en.store(gain, std::memory_order_relaxed);
+    g_cfg_dirty.store(true, std::memory_order_release);
+    if (g_cfg_ev) SetEvent(g_cfg_ev);
+#else
+    vh_set_gain_config(russian, gain);
+#endif
+}
 
 // ---- UISliderWidget hooks: one wrapper per variant (original pointer differs) ----
 
-typedef void (*InitFn)(void *widget);
-typedef void (*RefreshFn)(void *widget, void *vm);
-typedef void (*CommitFn)(void *sub_this);
+typedef void (MGV_GAME_ABI *InitFn)(void *widget);
+typedef void (MGV_GAME_ABI *RefreshFn)(void *widget, void *vm);
+typedef void (MGV_GAME_ABI *CommitFn)(void *sub_this);
 static uint64_t g_orig_init[7], g_orig_refresh[7], g_orig_commit[7];
 
 static void slider_init(int v, void *widget) {
@@ -133,7 +160,7 @@ static void slider_init(int v, void *widget) {
     if (ours) g_perf.sl_ours_calls.fetch_add(1, std::memory_order_relaxed);
 #endif
     if (ours) {
-        *value_of(m) = clamp_slider(m == (void *)g_ru_member ? g_vh.gain_ru.load() : g_vh.gain_en.load());
+        set_slider_value(m, clamp_slider(m == (void *)g_ru_member ? g_vh.gain_ru.load() : g_vh.gain_en.load()));
         *(int32_t **)((uint8_t *)widget + 0x50) = value_of(m);
     }
 #ifdef MGV_PERF_DIAG
@@ -144,7 +171,7 @@ static void slider_init(int v, void *widget) {
     uint64_t t1 = vh_qpc_us();
 #endif
     if (ours) {
-        int32_t cur = *value_of(m);
+        int32_t cur = load_slider_value(m);
         *(int32_t *)((uint8_t *)widget + 0x68) = cur;
         *(int32_t *)((uint8_t *)widget + 0x6C) = 0;
         *(int32_t *)((uint8_t *)widget + 0x70) = 40;
@@ -174,6 +201,13 @@ static void slider_refresh(int v, void *widget, void *vm) {
     perf_update_max(g_perf.sl_max_overhead_us, ovh);
 #endif
     ((RefreshFn)g_orig_refresh[v])(widget, vm);
+    if (ours) {
+        const float gain = (float)load_slider_value(m) * 0.05f;
+        if (m == (void *)g_ru_member)
+            g_vh.gain_ru.store(gain, std::memory_order_relaxed);
+        else
+            g_vh.gain_en.store(gain, std::memory_order_relaxed);
+    }
 }
 static void slider_commit(int v, void *sub_this) {
 #ifdef MGV_PERF_DIAG
@@ -201,9 +235,9 @@ static void slider_commit(int v, void *sub_this) {
 #endif
 }
 
-template <int V> static void init_w(void *w) { slider_init(V, w); }
-template <int V> static void refresh_w(void *w, void *vm) { slider_refresh(V, w, vm); }
-template <int V> static void commit_w(void *s) { slider_commit(V, s); }
+template <int V> static void MGV_GAME_ABI init_w(void *w) { slider_init(V, w); }
+template <int V> static void MGV_GAME_ABI refresh_w(void *w, void *vm) { slider_refresh(V, w, vm); }
+template <int V> static void MGV_GAME_ABI commit_w(void *s) { slider_commit(V, s); }
 static const InitFn k_init_w[7] = {init_w<0>, init_w<1>, init_w<2>, init_w<3>, init_w<4>, init_w<5>, init_w<6>};
 static const RefreshFn k_refresh_w[7] = {refresh_w<0>, refresh_w<1>, refresh_w<2>, refresh_w<3>, refresh_w<4>, refresh_w<5>, refresh_w<6>};
 static const CommitFn k_commit_w[7] = {commit_w<0>, commit_w<1>, commit_w<2>, commit_w<3>, commit_w<4>, commit_w<5>, commit_w<6>};
@@ -212,6 +246,7 @@ static const CommitFn k_commit_w[7] = {commit_w<0>, commit_w<1>, commit_w<2>, co
 static int patch_all_refs(uint64_t from, uint64_t to) {
     uint64_t base = g_vh.img_base;
     uint64_t rdata_va = 0x5f41000, rdata_vs = 0x8a0c0c;
+#ifdef _WIN32
     if (vh_is_readable((void *)base, 0x400)) {
         const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)base;
         if (dos->e_magic == IMAGE_DOS_SIGNATURE && dos->e_lfanew > 0 && dos->e_lfanew <= 0x1000) {
@@ -228,6 +263,11 @@ static int patch_all_refs(uint64_t from, uint64_t to) {
             }
         }
     }
+#endif
+    if (!vh_is_readable((void *)(base + rdata_va), (size_t)rdata_vs)) {
+        vh_log("menu: .rdata range is not readable; refusing pointer scan");
+        return 0;
+    }
     int n = 0;
     uint64_t *p = (uint64_t *)(base + rdata_va);
     uint64_t *e = (uint64_t *)(base + rdata_va + (rdata_vs & ~7ull));
@@ -242,7 +282,8 @@ static bool hook_slider_widgets() {
     static const uint64_t init_slot[7] = {0x61cacd8, 0x61cad38, 0x61cad98, 0x61cadf8, 0x61cae58, 0x61caeb8, 0x61caf18};
     for (int v = 0; v < 7; v++) {
         const uint64_t *sl = (const uint64_t *)(b + init_slot[v]);
-        if (sl[0] != b + rva::SLIDER_INIT[v] || sl[2] != b + rva::SLIDER_REFRESH[v] || sl[4] != b + rva::SLIDER_COMMIT[v]) {
+        if (!vh_is_readable(sl, 5u * sizeof(uint64_t)) ||
+            sl[0] != b + rva::SLIDER_INIT[v] || sl[2] != b + rva::SLIDER_REFRESH[v] || sl[4] != b + rva::SLIDER_COMMIT[v]) {
             vh_log("ERROR: UISliderWidget variant %d check failed (%#llx %#llx %#llx)", v, sl[0], sl[2], sl[4]);
             return false;
         }
@@ -296,8 +337,12 @@ static bool prd0_insert(Prd0HashMap *map, uint32_t key, CTextDirectEntry *entry)
         }
         if (empty_s >= 0) {
             if (!vh_is_rw(&grp, sizeof(grp))) {
+#ifdef _WIN32
                 DWORD old;
                 if (!VirtualProtect(&grp, sizeof(grp), PAGE_READWRITE, &old)) return false;
+#else
+                return false;
+#endif
             }
             grp.slots[empty_s].key = key;
             grp.slots[empty_s].pad = 0;
@@ -550,7 +595,11 @@ static void try_inject_audio_par_structure() {
             new_members[dlg_idx + 1] = g_ru_member;
             new_members[dlg_idx + 2] = g_en_member;
             for (int i = dlg_idx + 1; i < (int)old_cnt; i++) new_members[i + 2] = old_members[i];
+#ifdef _WIN32
             InterlockedExchangePointer((PVOID *)(ps + 0x20), new_members);
+#else
+            __atomic_store_n((void ***)(ps + 0x20), &new_members[0], __ATOMIC_RELEASE);
+#endif
             *(volatile uint16_t *)(ps + 0x2A) = (uint16_t)(old_cnt + 2);
             *(volatile uint16_t *)(ps + 0x28) = (uint16_t)(old_cnt + 2);
             g_vh.menu_injected.store(1, std::memory_order_release);
@@ -565,17 +614,19 @@ static DWORD WINAPI menu_thread(LPVOID) {
 #ifdef MGV_PERF_DIAG
     perf_register_self_thread(g_perf.h_menu_thread);
 #endif
-    uint64_t b = g_vh.img_base;
+    const uint64_t b = g_vh.img_base;
     const uint32_t *ps_hash = (const uint32_t *)(b + rva::AUDIO_PS_HASH_AT);
-    if (*ps_hash != AUDIO_PS_HASH) {
-        vh_log("ERROR: AudioSettings hash mismatch (%#x): menu sliders off", *ps_hash);
+    if (!vh_is_readable(ps_hash, sizeof(*ps_hash)) || *ps_hash != AUDIO_PS_HASH) {
+        vh_log("ERROR: AudioSettings hash mismatch or unreadable (%p): menu sliders off", ps_hash);
         return 0;
     }
     g_audio_ps_desc = (uint64_t)ps_hash - 0x10;
     vh_log("AudioSettings desc=%#llx, TextMetaDataStore=%#llx",
-           g_audio_ps_desc, (unsigned long long)(b + rva::TEXT_STORE));
+           (unsigned long long)g_audio_ps_desc,
+           (unsigned long long)(b + rva::TEXT_STORE));
     if (!hook_slider_widgets()) return 0;
 
+#ifdef _WIN32
     g_cfg_ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     int tries = 0;
     bool logged_timeout = false;
@@ -597,10 +648,23 @@ static DWORD WINAPI menu_thread(LPVOID) {
                 vh_log("slider config saved: ru=%d en=%d", g_slider_ru_i32, g_slider_en_i32);
             }
         }
-        DWORD wait_ms = g_vh.menu_injected.load(std::memory_order_acquire) ? INFINITE : 1000u;
+        const DWORD wait_ms = g_vh.menu_injected.load(std::memory_order_acquire) ? INFINITE : 1000u;
         if (g_cfg_ev) WaitForSingleObject(g_cfg_ev, wait_ms);
         else Sleep(1000);
     }
+#else
+    int tries = 0;
+    while (!g_vh.menu_injected.load(std::memory_order_acquire) && tries < 600) {
+        if (g_vh.opus_frames_seen.load(std::memory_order_relaxed) > 5000)
+            try_inject_audio_par_structure();
+        if (!g_vh.menu_injected.load(std::memory_order_acquire)) {
+            ++tries;
+            Sleep(1000);
+        }
+    }
+    if (!g_vh.menu_injected.load(std::memory_order_acquire))
+        vh_log("menu_sliders: timed out waiting for AudioSettings structure");
+#endif
     return 0;
 }
 

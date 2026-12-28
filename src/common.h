@@ -10,6 +10,12 @@
 #include <atomic>
 #include <stdint.h>
 
+#ifndef _WIN32
+#define MGV_GAME_ABI __attribute__((ms_abi))
+#else
+#define MGV_GAME_ABI
+#endif
+
 struct VoiceHookState {
     std::atomic<float> gain_en{0.25f};
     std::atomic<float> gain_ru{1.00f};
@@ -62,6 +68,8 @@ constexpr uint64_t SLIDER_COMMIT[7] = {0x23a4ad0, 0x23a4690, 0x23a4360, 0x23a3fe
 void vh_log(const char *fmt, ...);
 void vh_load_config();
 void vh_save_config();
+void vh_set_gain_config(bool russian, float gain);
+void vh_menu_sync_gain(bool russian, float gain);
 bool vh_is_rw(const void *p, size_t n = 8);
 bool vh_is_readable(const void *p, size_t n = 8);
 bool vh_patch_qword(uint64_t *slot, uint64_t value);

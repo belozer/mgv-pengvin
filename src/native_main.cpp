@@ -13,6 +13,27 @@
 VoiceHookState g_vh;
 static const pengvin_host_api_t *g_host = nullptr;
 static uint64_t g_hook_slot = 0;
+static pengvin_config_id_t g_cfg_gain_en = 0;
+static pengvin_config_id_t g_cfg_gain_ru = 0;
+static bool g_cfg_gain_en_registered = false;
+static bool g_cfg_gain_ru_registered = false;
+
+static float clamp_gain(double value) {
+    if (!(value >= 0.0)) return 0.0f;
+    if (value > 2.0) return 2.0f;
+    return (float)value;
+}
+
+static void on_gain_en_changed(uintptr_t, pengvin_config_id_t, double value) {
+    const float gain = clamp_gain(value);
+    g_vh.gain_en.store(gain, std::memory_order_relaxed);
+    vh_menu_sync_gain(false, gain);
+}
+static void on_gain_ru_changed(uintptr_t, pengvin_config_id_t, double value) {
+    const float gain = clamp_gain(value);
+    g_vh.gain_ru.store(gain, std::memory_order_relaxed);
+    vh_menu_sync_gain(true, gain);
+}
 
 uint64_t vh_qpc_us() {
     struct timespec t{}; clock_gettime(CLOCK_MONOTONIC, &t);
@@ -30,7 +51,27 @@ bool vh_is_readable(const void *p, size_t n) {
     return g_host && g_host->memory.is_readable && p &&
         g_host->memory.is_readable((uintptr_t)p, n);
 }
-bool vh_is_rw(const void *p, size_t n) { return vh_is_readable(p, n); }
+bool vh_is_rw(const void *p, size_t n) {
+    if (!vh_is_readable(p, n) || !p || n == 0) return false;
+    const uintptr_t lo = (uintptr_t)p;
+    const uintptr_t hi = lo + n;
+    if (hi < lo) return false;
+    FILE *maps = fopen("/proc/self/maps", "r");
+    if (!maps) return false;
+    char line[512];
+    bool writable = false;
+    while (fgets(line, sizeof(line), maps)) {
+        unsigned long long map_lo = 0, map_hi = 0;
+        char perms[5] = {};
+        if (sscanf(line, "%llx-%llx %4s", &map_lo, &map_hi, perms) != 3) continue;
+        if (lo >= (uintptr_t)map_lo && hi <= (uintptr_t)map_hi) {
+            writable = perms[1] == 'w';
+            break;
+        }
+    }
+    fclose(maps);
+    return writable;
+}
 bool vh_patch_qword(uint64_t *slot, uint64_t value) {
     if (!g_host || !g_host->memory.write) return false;
     return g_host->memory.write((uintptr_t)slot, (const uint8_t*)&value, sizeof(value));
@@ -43,7 +84,58 @@ bool vh_stage_patch(uintptr_t addr, const uint8_t *expected,
         g_host->hooks.ctx, addr, expected, new_bytes, len
     );
 }
-void vh_load_config() {}
+void vh_load_config() {
+    if (!g_host || !g_host->config.register_float) {
+        vh_log("PengVIn Config API unavailable; using default voice gains");
+        return;
+    }
+
+    g_cfg_gain_ru = g_host->config.register_float(
+        g_host->config.ctx,
+        PENGVIN_UTF8_LIT("gain_ru"),
+        PENGVIN_UTF8_LIT("Russian voice volume"),
+        PENGVIN_UTF8_LIT("Volume of the Russian dubbing voice."),
+        1.0, 0.0, 2.0, 0.05, on_gain_ru_changed, 0);
+    g_cfg_gain_ru_registered = true;
+    g_cfg_gain_en = g_host->config.register_float(
+        g_host->config.ctx,
+        PENGVIN_UTF8_LIT("gain_en"),
+        PENGVIN_UTF8_LIT("Original voice volume"),
+        PENGVIN_UTF8_LIT("Volume of the original English voice under the dubbing."),
+        0.25, 0.0, 2.0, 0.05, on_gain_en_changed, 0);
+    g_cfg_gain_en_registered = true;
+
+    if (g_cfg_gain_ru_registered && g_host->config.get_float) {
+        const float gain = clamp_gain(g_host->config.get_float(g_host->config.ctx, g_cfg_gain_ru));
+        g_vh.gain_ru.store(gain, std::memory_order_relaxed);
+        vh_menu_sync_gain(true, gain);
+    }
+    if (g_cfg_gain_en_registered && g_host->config.get_float) {
+        const float gain = clamp_gain(g_host->config.get_float(g_host->config.ctx, g_cfg_gain_en));
+        g_vh.gain_en.store(gain, std::memory_order_relaxed);
+        vh_menu_sync_gain(false, gain);
+    }
+
+    vh_log("mixer settings registered (RU id=%u, EN id=%u; range 0..200%%)",
+           g_cfg_gain_ru, g_cfg_gain_en);
+}
+
+void vh_set_gain_config(bool russian, float gain) {
+    const float value = clamp_gain(gain);
+    if (russian) {
+        g_vh.gain_ru.store(value, std::memory_order_relaxed);
+        vh_menu_sync_gain(true, value);
+        if (g_host && g_host->config.set_float && g_cfg_gain_ru_registered)
+            g_host->config.set_float(g_host->config.ctx, g_cfg_gain_ru, value);
+    } else {
+        g_vh.gain_en.store(value, std::memory_order_relaxed);
+        vh_menu_sync_gain(false, value);
+        if (g_host && g_host->config.set_float && g_cfg_gain_en_registered)
+            g_host->config.set_float(g_host->config.ctx, g_cfg_gain_en, value);
+    }
+}
+
+// PengVIn owns persistence for registered Config API values.
 void vh_save_config() {}
 
 static bool init_voice_dir() {
@@ -195,10 +287,12 @@ bool pengvin_mod_entry(const pengvin_host_api_t *host, pengvin_mod_callbacks_t *
             (const uint8_t*)&orig, (const uint8_t*)&replacement, sizeof(replacement))) {
         vh_log("PengVIn refused WavePlayer vtable patch"); return false;
     }
+    vh_load_config();
     vh_init_mixer();
+    vh_init_menu_sliders();
     vh_init_tv_hook();
     callbacks->size = sizeof(*callbacks);
     callbacks->shutdown = native_shutdown;
-    vh_log("WavePlayer vt[27] patch staged; voice mixer initialization requested");
+    vh_log("WavePlayer vt[27] patch staged; voice mixer and Audio menu integration initialized");
     return true;
 }

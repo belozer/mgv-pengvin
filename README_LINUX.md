@@ -8,12 +8,14 @@ This is the first native Linux porting pass. It is **not yet a release-ready mod
 - Game identity and `WavePlayer` vtable/code validation using `title_base`, `title_image_size`, `title_timestamp`, and `memory.read`.
 - Staged replacement of `WavePlayer` vtable slot 27 through `hooks.stage_patch`.
 - The original voice index/PAK lookup, Opus decoding, decoder worker and PCM mixing implementation are retained in `mixer.cpp`.
+- Two volume controls (Russian dubbing and original English voice) are registered with the PengVIn Config API and mirrored into the game Audio settings menu.
+- Config API values provide defaults and host-managed persistence; changes made in the game Audio menu are sent back to the registered settings.
 - A Linux/POSIX compatibility layer for the mixer file I/O, allocation, worker thread and condition-variable operations.
 - Microsoft x64 ABI retained for the game-facing `WavePlayer` callback and original function call.
 
 ## Deliberately not ported in this pass
 
-Windows proxy DLL (`winmm`), menu injection, loading-screen hook, TV/Bink hook, VFS patch, and Windows performance diagnostics. The original `vfs_patch.cpp` is not part of the current build script and is unrelated to the core voice mixer path.
+Windows proxy DLL (`winmm`), loading-screen hook, VFS patch, and Windows performance diagnostics. The original `vfs_patch.cpp` is not part of the current build script and is unrelated to the core voice mixer path.
 
 ## Build
 
@@ -33,4 +35,5 @@ The output is `build/libmgv_voice.so`. Install it in a PengVIn mod directory wit
 2. Confirm `host->mod_dir` points to the directory containing the voice PAK files in the installed mod layout. If not, adjust the data path convention.
 3. Test the ABI at runtime: the replacement callback is `ms_abi`; the original function pointer is also called with `ms_abi`.
 4. Check mapping/worker lifetime and shutdown behavior under the actual host.
-5. Run in-game tests. The code is not claimed to be runtime-verified yet.
+5. Verify the two injected Audio-menu sliders, live gain changes while dragging, and persistence through PengVIn Config API across game restarts.
+6. Run in-game tests. The code is not claimed to be runtime-verified yet.
